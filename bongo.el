@@ -42,6 +42,8 @@
 
 (require 'pcase)
 (require 'cl-lib)
+(require 'json)
+(require 'subr-x)
 
 ;; We try to load this library so that we can later decide
 ;; whether to enable Bongo Last.fm mode by default.
@@ -512,6 +514,12 @@ See also `bongo-album-cover-file-names'."
 (defcustom bongo-join-inserted-tracks t
   "Whether to automatically join newly-inserted tracks.
 This is done by repeatedly running `bongo-join'."
+  :type 'boolean
+  :group 'bongo-display)
+
+(defcustom bongo-collapse-inserted-albums nil
+  "Whether album sections created by inserting tracks start collapsed.
+This takes effect when `bongo-join-inserted-tracks' is non-nil."
   :type 'boolean
   :group 'bongo-display)
 
@@ -1971,7 +1979,7 @@ When called interactively, CALLED-INTERACTIVELY-P is non-nil."
   "Structured track information in Bongo."
   :group 'bongo)
 
-(defcustom bongo-potential-external-fields '(artist album)
+(defcustom bongo-potential-external-fields '(artist collection album)
   "The fields that may be used to join tracks into sections.
 Currently, this list needs to be completely ordered, starting with
 the most general field and ending with the most specific field."
@@ -1987,12 +1995,14 @@ This function should be chosen so that the following identity holds:
           (bongo-file-name-from-infoset
            (bongo-infoset-from-file-name FILE-NAME)))
 
-Good functions are `bongo-default-infoset-from-file-name'
+Good functions are `bongo-default-infoset-from-file-name',
+`bongo-metadata-infoset-from-file-name' (reads metadata tags)
 and `bongo-simple-infoset-from-file-name'.
 
 See also `bongo-file-name-from-infoset-function'."
   :type 'function
   :options '(bongo-default-infoset-from-file-name
+             bongo-metadata-infoset-from-file-name
              bongo-simple-infoset-from-file-name)
   :group 'bongo-file-names
   :group 'bongo-infosets)
@@ -2062,6 +2072,11 @@ This is used by `bongo-default-format-infoset'."
 (defface bongo-artist
   '((t (:inherit font-lock-keyword-face)))
   "Face used for Bongo artist names."
+  :group 'bongo-faces)
+
+(defface bongo-collection
+  '((t (:inherit font-lock-type-face)))
+  "Face used for Bongo collections, the folders grouping an artist's albums."
   :group 'bongo-faces)
 
 (defface bongo-album '((t nil))
@@ -2203,6 +2218,8 @@ each field and separates the obtained field values using
     (cl-case type
      ((artist)
       (propertize (bongo-alist-get data 'name) 'face 'bongo-artist))
+     ((collection)
+      (propertize (bongo-alist-get data 'name) 'face 'bongo-collection))
      ((album)
       ;; These variables are used in `bongo-album-format',
       ;; so their names are significant.
@@ -2416,6 +2433,354 @@ As a special case, return nil if FILE-NAME is nil."
                        (if (bongo-uri-p file-name)
                            (bongo-unescape-uri file-name)
                          file-name)))))))
+
+;;;; Metadata infosets
+
+(defcustom bongo-ffprobe-program "ffprobe"
+  "Program used to read metadata tags from audio files."
+  :type 'string
+  :group 'bongo-infosets)
+
+(defcustom bongo-metadata-cache-file
+  (locate-user-emacs-file "bongo-metadata.eld")
+  "File that keeps metadata read from audio files between sessions.
+If nil, metadata is kept only for the current session."
+  :type '(choice (const :tag "None" nil) file)
+  :group 'bongo-infosets)
+
+(defvar bongo-metadata-cache nil
+  "Hash table mapping file names to (MTIME . INFOSET), or nil if not loaded.")
+
+(defvar bongo-metadata-cache-save-timer nil
+  "Idle timer that saves `bongo-metadata-cache', or nil.")
+
+(defun bongo-metadata-cache ()
+  "Return the metadata cache, loading it from disk on first use."
+  (or bongo-metadata-cache
+      (setq bongo-metadata-cache
+            (or (and bongo-metadata-cache-file
+                     (file-readable-p bongo-metadata-cache-file)
+                     (ignore-errors
+                       (with-temp-buffer
+                         (insert-file-contents bongo-metadata-cache-file)
+                         (let ((table (read (current-buffer))))
+                           (and (hash-table-p table) table)))))
+                (make-hash-table :test 'equal)))))
+
+(defun bongo-metadata-cache-save ()
+  "Write the metadata cache to `bongo-metadata-cache-file'."
+  (setq bongo-metadata-cache-save-timer nil)
+  (when (and bongo-metadata-cache bongo-metadata-cache-file)
+    (with-temp-file bongo-metadata-cache-file
+      (let ((print-length nil)
+            (print-level nil))
+        (prin1 bongo-metadata-cache (current-buffer))))))
+
+(defun bongo-metadata-cache-clear ()
+  "Forget all metadata read from audio files and CUE sheets."
+  (interactive)
+  (setq bongo-metadata-cache (make-hash-table :test 'equal))
+  (bongo-metadata-cache-save))
+
+(defun bongo-metadata-cache-schedule-save ()
+  "Save the metadata cache once Emacs is idle."
+  (when (and bongo-metadata-cache-file
+             (null bongo-metadata-cache-save-timer))
+    (setq bongo-metadata-cache-save-timer
+          (run-with-idle-timer 5 nil 'bongo-metadata-cache-save))))
+
+(defun bongo-metadata-read-tags (file-name)
+  "Return the metadata tags of FILE-NAME as an alist.
+Keys are lower-case strings; container tags come before stream tags.
+Return nil if the tags cannot be read."
+  (with-temp-buffer
+    (when (eq 0 (ignore-errors
+                  (call-process bongo-ffprobe-program nil t nil
+                                "-v" "quiet" "-print_format" "json"
+                                "-show_entries" "format_tags:stream_tags"
+                                "-select_streams" "a:0"
+                                (expand-file-name file-name))))
+      (let* ((json (ignore-errors
+                     (let ((json-object-type 'alist)
+                           (json-array-type 'list)
+                           (json-key-type 'string))
+                       (json-read-from-string (buffer-string)))))
+             (format-tags (cdr (assoc "tags" (cdr (assoc "format" json)))))
+             (stream-tags (cdr (assoc "tags" (car (cdr (assoc "streams" json)))))))
+        (mapcar (lambda (tag)
+                  (cons (downcase (car tag))
+                        (if (stringp (cdr tag))
+                            (string-trim (cdr tag))
+                          (format "%s" (cdr tag)))))
+                (append format-tags stream-tags))))))
+
+(defcustom bongo-split-cue-files t
+  "Whether to insert an audio file described by a CUE sheet as its tracks.
+If nil, insert such a file as one track."
+  :type 'boolean
+  :group 'bongo-file-names)
+
+(defun bongo-cue-time-seconds (time)
+  "Convert CUE TIME \"MM:SS:FF\" (75 frames a second) to seconds."
+  (let ((parts (mapcar 'string-to-number (split-string time ":"))))
+    (+ (* 60.0 (nth 0 parts)) (nth 1 parts) (/ (nth 2 parts) 75.0))))
+
+(defun bongo-cue-parse (base)
+  "Parse the CUE sheet in the current buffer for the audio file BASE.
+Return (:performer P :title T :date D :tracks TRACKS), TRACKS being
+the tracks of BASE in sheet order, each (:number N :title T
+:performer P :start SECONDS).  A track belongs to the file its
+INDEX 01 is in.  Return nil if no FILE line names BASE."
+  (let ((value-re "[ \t]+\"?\\([^\"\r\n]*\\)\"?")
+        sheet tracks track in-file found)
+    (goto-char (point-min))
+    (while (not (eobp))
+      (let ((line (string-trim-right
+                   (buffer-substring-no-properties
+                    (line-beginning-position) (line-end-position))
+                   "[ \t\r]+")))
+        (cond
+         ((or (string-match "\\`FILE[ \t]+\"\\([^\"]*\\)\"" line)
+              (string-match "\\`FILE[ \t]+\\(.+?\\)\\(?:[ \t]+[A-Z0-9]+\\)?\\'"
+                            line))
+          (setq in-file (string= (match-string 1 line) base))
+          (when in-file (setq found t)))
+         ((string-match "\\`[ \t]+TRACK[ \t]+\\([0-9]+\\)" line)
+          (when track (push track tracks))
+          (setq track (list :number (string-to-number (match-string 1 line)))))
+         ((string-match (concat "\\`\\(PERFORMER\\|TITLE\\|REM DATE\\)"
+                                value-re)
+                        line)
+          (let ((key (cdr (assoc (match-string 1 line)
+                                 '(("PERFORMER" . :performer)
+                                   ("TITLE" . :title)
+                                   ("REM DATE" . :date))))))
+            (unless (plist-get sheet key)
+              (setq sheet (plist-put sheet key
+                                     (string-trim (match-string 2 line)))))))
+         ((and track
+               (string-match (concat "\\`[ \t]+\\(PERFORMER\\|TITLE\\)"
+                                     value-re)
+                             line))
+          (setq track (plist-put track
+                                 (if (string= (match-string 1 line) "TITLE")
+                                     :title :performer)
+                                 (string-trim (match-string 2 line)))))
+         ((and track
+               (string-match
+                "\\`[ \t]+INDEX[ \t]+01[ \t]+\\([0-9]+:[0-9]+:[0-9]+\\)"
+                line))
+          (setq track (plist-put track :start
+                                 (bongo-cue-time-seconds
+                                  (match-string 1 line))))
+          (setq track (plist-put track :in-file in-file)))))
+      (forward-line 1))
+    (when track (push track tracks))
+    (when found
+      (plist-put sheet :tracks
+                 (mapcar (lambda (track)
+                           (let (clean)
+                             (while track
+                               (unless (eq (car track) :in-file)
+                                 (setq clean (nconc clean
+                                                    (list (car track)
+                                                          (cadr track)))))
+                               (setq track (cddr track)))
+                             clean))
+                         (cl-remove-if-not
+                          (lambda (track) (plist-get track :in-file))
+                          (nreverse tracks)))))))
+
+(defvar bongo-cue-directory-cache (make-hash-table :test 'equal)
+  "Hash table mapping directories to (MTIME . CUES).
+Each element of CUES is (FILE-NAME MTIME CONTENTS).")
+
+(defun bongo-cue-directory-sheets (directory)
+  "Return the CUE sheets in DIRECTORY as a list of (FILE-NAME MTIME CONTENTS).
+Results are reused until DIRECTORY or a sheet in it changes."
+  (let* ((directory (file-name-as-directory (expand-file-name directory)))
+         (mtime (nth 5 (file-attributes directory)))
+         (cached (gethash directory bongo-cue-directory-cache)))
+    (unless (and cached (equal (car cached) mtime))
+      (setq cached (cons mtime
+                         (mapcar (lambda (cue) (list cue nil nil))
+                                 (ignore-errors
+                                   (directory-files directory t
+                                                    "\\.cue\\'")))))
+      (puthash directory cached bongo-cue-directory-cache))
+    (dolist (entry (cdr cached))
+      (let ((cue-mtime (nth 5 (file-attributes (car entry)))))
+        (unless (equal cue-mtime (nth 1 entry))
+          (setcdr entry
+                  (list cue-mtime
+                        (with-temp-buffer
+                          (ignore-errors (insert-file-contents (car entry)))
+                          (buffer-string)))))))
+    (cdr cached)))
+
+(defun bongo-cue-sheet (file-name)
+  "Return the parsed CUE sheet that describes FILE-NAME, or nil.
+A CUE sheet in the same directory describes FILE-NAME when one of
+its FILE lines names it.  See `bongo-cue-parse' for the format."
+  (let ((base (file-name-nondirectory file-name)))
+    (cl-some (lambda (entry)
+               (with-temp-buffer
+                 (insert (nth 2 entry))
+                 (bongo-cue-parse base)))
+             (bongo-cue-directory-sheets
+              (file-name-directory (expand-file-name file-name))))))
+
+(defun bongo-metadata-cue-tags (file-name)
+  "Return album tags from the CUE sheet that describes FILE-NAME, or nil.
+The tags present the whole file as one album."
+  (let* ((sheet (bongo-cue-sheet file-name))
+         (title (plist-get sheet :title)))
+    (when title
+      `(("title" . ,title)
+        ("album" . ,title)
+        ,@(when (plist-get sheet :performer)
+            `(("artist" . ,(plist-get sheet :performer))))
+        ,@(when (plist-get sheet :date)
+            `(("date" . ,(plist-get sheet :date))))))))
+
+(defun bongo-cue-track-infoset (sheet track end)
+  "Return the infoset of CUE TRACK of SHEET, which ends at END or nil."
+  (let ((infoset
+         (bongo-metadata-infoset-from-tags
+          `(("title" . ,(or (plist-get track :title)
+                            (format "Track %02d" (plist-get track :number))))
+            ,@(when (plist-get track :performer)
+                `(("artist" . ,(plist-get track :performer))))
+            ,@(when (plist-get sheet :performer)
+                `(("album_artist" . ,(plist-get sheet :performer))))
+            ,@(when (plist-get sheet :title)
+                `(("album" . ,(plist-get sheet :title))))
+            ,@(when (plist-get sheet :date)
+                `(("date" . ,(plist-get sheet :date))))
+            ("track" . ,(number-to-string (plist-get track :number)))))))
+    (if (null end)
+        infoset
+      (mapcar (lambda (field)
+                (if (eq (car field) 'track)
+                    (append field
+                            `((length . ,(- end (plist-get track :start)))))
+                  field))
+              infoset))))
+
+(defun bongo-insert-cue-tracks (file-name sheet)
+  "Insert a track line for each track of CUE SHEET describing FILE-NAME."
+  (let ((tracks (plist-get sheet :tracks)))
+    (while tracks
+      (let* ((track (car tracks))
+             (end (plist-get (cadr tracks) :start)))
+        (bongo-insert-line 'bongo-file-name file-name
+                           'bongo-collection
+                           (bongo-collection-for-file
+                            file-name (plist-get sheet :performer))
+                           'bongo-cue-start (plist-get track :start)
+                           'bongo-cue-end end
+                           'bongo-infoset
+                           (bongo-cue-track-infoset sheet track end)))
+      (setq tracks (cdr tracks)))))
+
+(defun bongo-metadata-tag (tags &rest keys)
+  "Return the first non-empty value in TAGS for any of KEYS."
+  (cl-some (lambda (key)
+             (let ((value (cdr (assoc key tags))))
+               (and value (not (string= value "")) value)))
+           keys))
+
+(defun bongo-metadata-tag-numbers (value)
+  "Parse VALUE such as \"7/12\" into (NUMBER . TOTAL).
+NUMBER is nil unless positive; TOTAL is nil when absent."
+  (when value
+    (let* ((parts (split-string value "/"))
+           (number (string-to-number (car parts)))
+           (total (and (cdr parts) (string-to-number (cadr parts)))))
+      (cons (and (> number 0) number)
+            (and total (> total 0) total)))))
+
+(defun bongo-metadata-infoset-from-tags (tags)
+  "Build an infoset from metadata TAGS, or return nil if TAGS lack a title.
+The artist is the album artist when there is one, so compilations stay
+in one section; a differing track artist is shown before the title."
+  (let ((title (bongo-metadata-tag tags "title")))
+    (when title
+      (let* ((track-artist (bongo-metadata-tag tags "artist"))
+             (artist (or (bongo-metadata-tag
+                          tags "album_artist" "albumartist" "album artist")
+                         track-artist))
+             (album (bongo-metadata-tag tags "album"))
+             (date (bongo-metadata-tag tags "date" "year" "tyer"))
+             (year (and date (string-match "[0-9]\\{4\\}" date)
+                        (match-string 0 date)))
+             (track (car (bongo-metadata-tag-numbers
+                          (bongo-metadata-tag tags "track" "tracknumber"))))
+             (disc (bongo-metadata-tag-numbers
+                    (bongo-metadata-tag tags "disc" "discnumber")))
+             (index (when track
+                      (if (and (car disc)
+                               (or (> (car disc) 1)
+                                   (and (cdr disc) (> (cdr disc) 1))))
+                          (format "%d-%02d" (car disc) track)
+                        (format "%02d" track)))))
+        `(,(if artist `(artist (name . ,artist)) '(artist . unknown))
+          ,(if album
+               `(album ,@(when year `((year . ,year)))
+                       (title . ,album))
+             '(album . unknown))
+          (track ,@(when index `((index . ,index)))
+                 (title . ,(if (and track-artist artist
+                                    (not (string= track-artist artist)))
+                               (concat track-artist " – " title)
+                             title))))))))
+
+(defun bongo-metadata-infoset (file-name)
+  "Return the infoset built from the metadata tags of FILE-NAME, or nil.
+Results are cached until the file or a CUE sheet next to it changes."
+  (let* ((cache (bongo-metadata-cache))
+         (mtime (list (nth 5 (file-attributes file-name))
+                      (mapcar 'cadr (bongo-cue-directory-sheets
+                                     (file-name-directory
+                                      (expand-file-name file-name))))))
+         (entry (gethash file-name cache)))
+    (if (and entry (equal (car entry) mtime))
+        (cdr entry)
+      (let* ((tags (bongo-metadata-read-tags file-name))
+             (cue-tags (bongo-metadata-cue-tags file-name))
+             (infoset (bongo-metadata-infoset-from-tags
+                       (if (null cue-tags)
+                           tags
+                         (append cue-tags
+                                 (cl-remove-if
+                                  (lambda (tag)
+                                    (member (car tag)
+                                            '("track" "tracknumber"
+                                              "disc" "discnumber"
+                                              "album_artist" "albumartist"
+                                              "album artist")))
+                                  tags))))))
+        (puthash file-name (cons mtime infoset) cache)
+        (bongo-metadata-cache-schedule-save)
+        infoset))))
+
+(defun bongo-metadata-infoset-from-file-name (file-name)
+  "Return an infoset for FILE-NAME built from its metadata tags.
+Fall back to `bongo-default-infoset-from-file-name' for URIs, remote
+files and files without a title tag."
+  (let ((infoset (and (not (bongo-uri-p file-name))
+                      (not (file-remote-p file-name))
+                      (file-regular-p file-name)
+                      (bongo-metadata-infoset file-name))))
+    (if (null infoset)
+        (bongo-default-infoset-from-file-name file-name)
+      (if (and (boundp 'bongo-track-length) bongo-track-length)
+          (mapcar (lambda (field)
+                    (if (eq (car field) 'track)
+                        (append field `((length . ,bongo-track-length)))
+                      field))
+                  infoset)
+        infoset))))
 
 (defun bongo-double-alist-get (alist-1 key-1 key-2)
   (let ((alist-2 (bongo-alist-get alist-1 key-1)))
@@ -2981,13 +3346,55 @@ You should use `bongo-line-infoset' most of the time."
 You should use `bongo-line-infoset' most of the time."
   (unless (bongo-track-line-p point)
     (error "Point is not on a track line"))
-  (or (bongo-line-get-property 'bongo-infoset point)
-      (cond ((bongo-uri-track-line-p point)
-             (bongo-uri-track-infoset point))
-            ((bongo-file-track-line-p point)
-             (bongo-file-track-infoset point))
-            ((bongo-action-track-line-p point)
-             (bongo-action-track-infoset point)))))
+  (bongo-infoset-with-collection
+   (or (bongo-line-get-property 'bongo-infoset point)
+       (cond ((bongo-uri-track-line-p point)
+              (bongo-uri-track-infoset point))
+             ((bongo-file-track-line-p point)
+              (bongo-file-track-infoset point))
+             ((bongo-action-track-line-p point)
+              (bongo-action-track-infoset point))))
+   (bongo-line-get-property 'bongo-collection point)))
+
+(defun bongo-infoset-with-collection (infoset collection)
+  "Return INFOSET with a COLLECTION field after its artist field.
+If COLLECTION is nil, return INFOSET."
+  (if (null collection)
+      infoset
+    (let ((field `(collection (name . ,collection))))
+      (if (assq 'artist infoset)
+          (apply 'append
+                 (mapcar (lambda (existing)
+                           (if (eq (car existing) 'artist)
+                               (list existing field)
+                             (list existing)))
+                         infoset))
+        (cons field infoset)))))
+
+(defvar bongo-insert-root nil
+  "Directory the current directory-tree insertion started from, or nil.")
+
+(defun bongo-collection-for-file (file-name artist)
+  "Return the collection of FILE-NAME by ARTIST, or nil.
+The collection names the folders between the folder of FILE-NAME and
+the folder named after ARTIST, below `bongo-insert-root'."
+  (when bongo-insert-root
+    (let* ((root (directory-file-name (expand-file-name bongo-insert-root)))
+           (album (directory-file-name
+                   (file-name-directory (expand-file-name file-name))))
+           (directory (directory-file-name (file-name-directory album)))
+           (names nil))
+      (while (and (string-prefix-p (file-name-as-directory root)
+                                   (file-name-as-directory directory))
+                  (not (string= directory root))
+                  (not (and (stringp artist)
+                            (string= (downcase (file-name-nondirectory directory))
+                                     (downcase artist)))))
+        (push (file-name-nondirectory directory) names)
+        (setq directory (directory-file-name
+                         (file-name-directory directory))))
+      (when names
+        (mapconcat 'identity names " / ")))))
 
 (defun bongo-header-infoset (&optional point)
   "Return the infoset for the header at POINT.
@@ -3521,7 +3928,8 @@ Actually only look at the terminating newline."
         'bongo-fields 'bongo-external-fields
         'bongo-header 'bongo-collapsed
         'bongo-marked 'bongo-reference-counted-marker
-        'bongo-player 'bongo-played)
+        'bongo-player 'bongo-played
+        'bongo-cue-start 'bongo-cue-end 'bongo-collection)
   "List of semantic text properties used in Bongo buffers.
 When redisplaying lines, semantic text properties are preserved,
 whereas all other text properties (e.g., `face') are discarded.")
@@ -3635,12 +4043,28 @@ to be joinable on a field."
   (let ((fields (reverse bongo-potential-external-fields))
         (joining-fields nil))
     (while fields
-      (if (bongo-region-joinable-on-field-p beg end (car fields))
-          (when (null joining-fields)
-            (setq joining-fields fields))
-        (setq joining-fields nil))
+      (cond ((bongo-region-field-absent-p beg end (car fields)))
+            ((bongo-region-joinable-on-field-p beg end (car fields))
+             (when (null joining-fields)
+               (setq joining-fields fields)))
+            (t (setq joining-fields nil)))
       (setq fields (cdr fields)))
-    joining-fields))
+    (cl-remove-if (lambda (field)
+                    (bongo-region-field-absent-p beg end field))
+                  joining-fields)))
+
+(defun bongo-region-field-absent-p (beg end field)
+  "Return non-nil if no object line between BEG and END has a FIELD value."
+  (save-excursion
+    (goto-char beg)
+    (catch 'return
+      (bongo-ignore-movement-errors
+        (bongo-snap-to-object-line)
+        (while (< (point) end)
+          (when (bongo-line-field-value field)
+            (throw 'return nil))
+          (bongo-next-object-line)))
+      t)))
 
 (defun bongo-potential-external-fields-at-point (&optional point)
   "Return the names of the fields that could join tracks around POINT.
@@ -4910,10 +5334,24 @@ The variable `bongo-renice-command' says what command to use."
                 (format "%s %d -p %d" bongo-renice-command
                         priority pid)))
 
-(defun bongo-play-file (file-name &optional backend)
+(defun bongo-segment-arguments (backend start end)
+  "Return the arguments making BACKEND play from START to END seconds.
+END may be nil, meaning the end of the file."
+  (cl-case backend
+    ((mpv) `(,(format "--start=%s" start)
+             ,@(when end (list (format "--end=%s" end)))))
+    ((mplayer) `("-ss" ,(format "%s" start)
+                 ,@(when end (list "-endpos" (format "%s" (- end start))))))
+    ((vlc) `(,(format "--start-time=%s" start)
+             ,@(when end (list (format "--stop-time=%s" end)))))
+    (t (error "Backend `%s' cannot play part of a file" backend))))
+
+(defun bongo-play-file (file-name &optional backend start end)
   "Start playing FILE-NAME using BACKEND and return the new player.
 If BACKEND is omitted or nil, Bongo will try to find the best player
   backend for FILE-NAME (using `bongo-backend-for-file').
+If START is non-nil, play from START to END seconds into the file,
+  or to its end if END is nil.
 This function runs `bongo-player-started-functions'."
   (let* ((backend (or (and backend (bongo-backend backend))
                       (bongo-backend-for-file file-name)
@@ -4929,8 +5367,16 @@ This function runs `bongo-player-started-functions'."
           (when (consp file-name)
             (setq extra-arguments (nconc (cdr file-name) extra-arguments))
             (setq file-name (car file-name))))))
+    (when start
+      (setq extra-arguments
+            (append (bongo-segment-arguments
+                     (bongo-backend-name backend) start end)
+                    extra-arguments)))
     (let* ((player (funcall constructor file-name extra-arguments))
            (process (bongo-player-process player)))
+      (when start
+        (bongo-player-put player 'segment-start start)
+        (bongo-player-put player 'segment-end end))
       (prog1 player
         (when (and bongo-player-process-priority
                    process (eq 'run (process-status process)))
@@ -5306,9 +5752,13 @@ If PLAYER does not support seeking, signal an error."
 
 (defun bongo-player-seek-to (player n)
   "Tell PLAYER to seek N units relative to the current position.
-If PLAYER does not support seeking, signal an error."
+If PLAYER does not support seeking, signal an error.
+For a player of part of a file, seconds count from the part's start."
   (bongo-player-call-with-default
-   player 'seek-to 'bongo-default-player-seek-to n))
+   player 'seek-to 'bongo-default-player-seek-to
+   (if (bongo-player-get player 'segment-start)
+       (+ n (bongo-player-get player 'segment-start))
+     n)))
 
 (defun bongo-player-elapsed-time (player)
   "Return the number of seconds PLAYER has played so far.
@@ -5316,7 +5766,10 @@ If the player backend cannot report this, return nil.
 The return value is always a floating point number or nil."
   (let ((value (bongo-player-call-with-default
                 player 'get-elapsed-time
-                'bongo-default-player-get-elapsed-time)))
+                'bongo-default-player-get-elapsed-time))
+        (start (bongo-player-get player 'segment-start)))
+    (when (and value start)
+      (setq value (max 0 (- value start))))
     (and value (>= value 0) (float value))))
 
 (defun bongo-player-total-time (player)
@@ -5325,7 +5778,12 @@ If the player backend cannot report this, return nil.
 The return value is always a floating point number or nil."
   (let ((value (bongo-player-call-with-default
                 player 'get-total-time
-                'bongo-default-player-get-total-time)))
+                'bongo-default-player-get-total-time))
+        (start (bongo-player-get player 'segment-start))
+        (end (bongo-player-get player 'segment-end)))
+    (when start
+      (setq value (cond (end (- end start))
+                        (value (- value start)))))
     ;; In most cases, zero means "I don't know".
     (and value (> value 0) (float value))))
 
@@ -7211,7 +7669,9 @@ signal an error if there is no track after POINT."
                          (bongo-line-action))
                       (bongo-play-file
                        (bongo-line-file-name)
-                       (bongo-line-get-property 'bongo-backend)))))
+                       (bongo-line-get-property 'bongo-backend)
+                       (bongo-line-get-property 'bongo-cue-start)
+                       (bongo-line-get-property 'bongo-cue-end)))))
                (bongo-player-put player 'infoset (bongo-line-infoset))
                (setq bongo-player player)
                (bongo-line-set-property 'bongo-player player)
@@ -8073,6 +8533,27 @@ If any other value, insert the whole directory tree."
                  (other :tag "Yes" t))
   :group 'bongo)
 
+(defvar bongo-last-insert-directory nil
+  "Directory the last interactive insertion started from, or nil.")
+
+(defun bongo-insert-prompt-directory ()
+  "Return the directory to start an interactive insertion from.
+In Dired, that is the Dired directory; elsewhere, the directory of
+the last insertion, or `default-directory' if there was none."
+  (if (or (eq major-mode 'dired-mode)
+          (null bongo-last-insert-directory)
+          (not (file-directory-p bongo-last-insert-directory)))
+      default-directory
+    bongo-last-insert-directory))
+
+(defun bongo-remember-insert-directory (file-name)
+  "Remember the directory containing FILE-NAME for the next insertion.
+Return FILE-NAME."
+  (setq bongo-last-insert-directory
+        (file-name-directory
+         (directory-file-name (expand-file-name file-name))))
+  file-name)
+
 (defun bongo-insert-file (file-name)
   "Insert FILE-NAME into the current Bongo buffer.
 If FILE-NAME is the name of a directory, insert its contents;
@@ -8089,13 +8570,14 @@ unless `find-file-wildcards' is set to nil."
   ;; syntax for discarding whatever comes before.
   (interactive
    (list (let ((file-string
-                (read-file-name
-                 (if (memq bongo-insert-whole-directory-trees '(nil ask))
-                     "Insert file or directory: "
-                   "Insert file or directory tree: ")
-                 default-directory nil nil
-                 (when (eq major-mode 'dired-mode)
-                   (dired-get-filename t)))))
+                (bongo-remember-insert-directory
+                 (read-file-name
+                  (if (memq bongo-insert-whole-directory-trees '(nil ask))
+                      "Insert file or directory: "
+                    "Insert file or directory tree: ")
+                  (bongo-insert-prompt-directory) nil nil
+                  (when (eq major-mode 'dired-mode)
+                    (dired-get-filename t))))))
            (cond ((string-match "\\`/:" file-string)
                   (expand-file-name (substring file-string 2)))
                  ((null find-file-wildcards)
@@ -8104,31 +8586,290 @@ unless `find-file-wildcards' is set to nil."
                   (or (file-expand-wildcards file-string t)
                       (and (file-exists-p file-string)
                            (expand-file-name file-string))))))))
-  (cond ((null file-name)
-         (error "No matching files found"))
-        ((consp file-name)
-         (if (null (cdr file-name))
-             (bongo-insert-file (car file-name))
+  (let (cue-sheet)
+    (cond ((null file-name)
+           (error "No matching files found"))
+          ((consp file-name)
+           (if (null (cdr file-name))
+               (bongo-insert-file (car file-name))
+             (with-bongo-buffer
+               (let ((beginning (point)))
+                 (mapc 'bongo-insert-file file-name)
+                 (bongo-maybe-join-inserted-tracks beginning (point))))))
+          ((file-directory-p file-name)
+           (if (if (eq bongo-insert-whole-directory-trees 'ask)
+                   (y-or-n-p (format "Insert whole directory tree (`%s')? "
+                                     file-name))
+                 bongo-insert-whole-directory-trees)
+               (bongo-insert-directory-tree file-name)
+             (bongo-insert-directory file-name)))
+          ((bongo-playlist-file-p file-name)
+           (bongo-insert-playlist-contents file-name))
+          ((and bongo-split-cue-files
+                (not (bongo-uri-p file-name))
+                (plist-get (setq cue-sheet (bongo-cue-sheet file-name)) :tracks))
+           (let ((interactive (called-interactively-p 'interactive)))
+             (with-bongo-buffer
+               (let ((beginning (point)))
+                 (bongo-insert-cue-tracks file-name cue-sheet)
+                 (when interactive
+                   (bongo-maybe-join-inserted-tracks beginning (point)))))))
+          (t
            (with-bongo-buffer
-             (let ((beginning (point)))
-               (mapc 'bongo-insert-file file-name)
-               (bongo-maybe-join-inserted-tracks beginning (point))))))
-        ((file-directory-p file-name)
-         (if (if (eq bongo-insert-whole-directory-trees 'ask)
-                 (y-or-n-p (format "Insert whole directory tree (`%s')? "
-                                   file-name))
-               bongo-insert-whole-directory-trees)
-             (bongo-insert-directory-tree file-name)
-           (bongo-insert-directory file-name)))
-        ((bongo-playlist-file-p file-name)
-         (bongo-insert-playlist-contents file-name))
-        (t
-         (with-bongo-buffer
-           (bongo-insert-line 'bongo-file-name file-name))
-         (when (and (called-interactively-p 'interactive) (not (bongo-buffer-p)))
-           (message "Inserted track: %s"
-                    (bongo-format-infoset
-                     (bongo-infoset-from-file-name file-name)))))))
+             (bongo-insert-line
+              'bongo-file-name file-name
+              'bongo-collection
+              (and bongo-insert-root
+                   (bongo-collection-for-file
+                    file-name (bongo-infoset-artist-name
+                               (bongo-infoset-from-file-name file-name))))))
+           (when (and (called-interactively-p 'interactive) (not (bongo-buffer-p)))
+             (message "Inserted track: %s"
+                      (bongo-format-infoset
+                       (bongo-infoset-from-file-name file-name))))))))
+
+(defcustom bongo-playlist-artwork nil
+  "Whether playlist buffers show the artwork of the playing track.
+The artwork takes the place of the Bongo logo."
+  :type 'boolean
+  :group 'bongo-display)
+
+(defcustom bongo-artwork-size 240
+  "Maximum width and height in pixels of artwork in playlist buffers."
+  :type 'integer
+  :group 'bongo-display)
+
+(defcustom bongo-ffmpeg-program "ffmpeg"
+  "Program used to extract artwork embedded in audio files."
+  :type 'string
+  :group 'bongo-display)
+
+(defcustom bongo-artwork-cache-directory
+  (locate-user-emacs-file "bongo-artwork/")
+  "Directory keeping artwork extracted from audio files."
+  :type 'directory
+  :group 'bongo-display)
+
+(defun bongo-artwork-file-in-directory (directory)
+  "Return the cover image file in DIRECTORY, or nil."
+  (let ((case-fold-search t))
+    (car (cl-remove-if-not
+          (lambda (file)
+            (string-match-p
+             "\\`\\(folder\\|album\\|artwork\\|cover\\|front\\)\\.\\(jpe?g\\|png\\)\\'"
+             (file-name-nondirectory file)))
+          (ignore-errors (directory-files directory t "\\`[^.]"))))))
+
+(defun bongo-embedded-artwork-file (file-name)
+  "Return a file holding the artwork embedded in FILE-NAME, or nil."
+  (let* ((attributes (file-attributes file-name))
+         (cache (expand-file-name
+                 (md5 (format "%s %S" (expand-file-name file-name)
+                              (nth 5 attributes)))
+                 bongo-artwork-cache-directory)))
+    (unless (file-exists-p cache)
+      (make-directory bongo-artwork-cache-directory t)
+      (unless (eq 0 (ignore-errors
+                      (call-process bongo-ffmpeg-program nil nil nil
+                                    "-v" "quiet" "-y"
+                                    "-i" (expand-file-name file-name)
+                                    "-an" "-map" "0:v:0" "-c" "copy"
+                                    "-frames:v" "1" "-f" "image2" cache)))
+        ;; Remember that the file has no artwork.
+        (write-region "" nil cache nil 'silent)))
+    (and (> (or (file-attribute-size (file-attributes cache)) 0) 0)
+         cache)))
+
+(defun bongo-track-artwork (file-name)
+  "Return an image of the artwork of FILE-NAME, or nil."
+  (when (and file-name (not (bongo-uri-p file-name))
+             (file-regular-p file-name))
+    (let ((file (or (bongo-artwork-file-in-directory
+                     (file-name-directory (expand-file-name file-name)))
+                    (bongo-embedded-artwork-file file-name))))
+      (when file
+        (ignore-errors
+          (create-image file nil nil
+                        :max-width bongo-artwork-size
+                        :max-height bongo-artwork-size
+                        :ascent 'center))))))
+
+(defcustom bongo-playlist-lyrics t
+  "Whether playlist buffers show timed lyrics next to the artwork.
+Lyrics come from an LRC file named like the playing track."
+  :type 'boolean
+  :group 'bongo-display)
+
+(defcustom bongo-lyrics-width 60
+  "Maximum width in characters of a lyrics line in playlist buffers."
+  :type 'integer
+  :group 'bongo-display)
+
+(defface bongo-lyrics
+  '((t :inherit shadow))
+  "Face used for lyrics lines other than the one being sung."
+  :group 'bongo-faces)
+
+(defface bongo-lyrics-current
+  '((t :inherit bold))
+  "Face used for the lyrics line being sung."
+  :group 'bongo-faces)
+
+(defun bongo-lyrics-file (file-name)
+  "Return the LRC file of FILE-NAME, or nil."
+  (when (and file-name (not (bongo-uri-p file-name)))
+    (let ((lrc (concat (file-name-sans-extension
+                        (expand-file-name file-name))
+                       ".lrc")))
+      (and (file-regular-p lrc) lrc))))
+
+(defun bongo-lyrics-parse (lrc)
+  "Return the timed lines of LRC as a vector of (SECONDS . TEXT).
+The lines are sorted by time; untimed lines are left out."
+  (let (lines)
+    (with-temp-buffer
+      (insert-file-contents lrc)
+      (goto-char (point-min))
+      (while (not (eobp))
+        (let (times)
+          (while (looking-at
+                  "\\[\\([0-9]+\\):\\([0-9]+\\(?:\\.[0-9]+\\)?\\)\\]")
+            (push (+ (* 60 (string-to-number (match-string 1)))
+                     (string-to-number (match-string 2)))
+                  times)
+            (goto-char (match-end 0)))
+          (let ((text (string-trim
+                       (buffer-substring-no-properties
+                        (point) (line-end-position)))))
+            (dolist (time times)
+              (push (cons time text) lines))))
+        (forward-line 1)))
+    (vconcat (sort lines (lambda (a b) (< (car a) (car b)))))))
+
+(defun bongo-lyrics-index (lyrics seconds)
+  "Return the index of the line of LYRICS sung at SECONDS.
+Return -1 before the first line."
+  (let ((index -1))
+    (while (and (< (1+ index) (length lyrics))
+                (<= (car (aref lyrics (1+ index))) seconds))
+      (setq index (1+ index)))
+    index))
+
+(defun bongo-lyrics-window (lyrics index rows)
+  "Return ROWS strings of LYRICS with the line at INDEX in the middle."
+  (let ((first (- index (/ rows 2))))
+    (cl-loop for row below rows
+             for i = (+ first row)
+             collect
+             (if (and (>= i 0) (< i (length lyrics)))
+                 (propertize
+                  (truncate-string-to-width
+                   (cdr (aref lyrics i)) bongo-lyrics-width nil nil "…")
+                  'face (if (= i index) 'bongo-lyrics-current 'bongo-lyrics))
+               ""))))
+
+(defun bongo-artwork-area-string (image &optional lyrics index)
+  "Return the text showing IMAGE at the top of a playlist buffer.
+With LYRICS, show them beside IMAGE, the line at INDEX in the middle."
+  (propertize
+   (if (null lyrics)
+       (concat "\n  " (propertize " " 'display image) "\n")
+     (let* ((size (image-size image t))
+            (width (car size))
+            (row-height (default-font-height))
+            (rows (max 1 (ceiling (cdr size) (float row-height))))
+            (image (cons 'image (plist-put (copy-sequence (cdr image))
+                                           :ascent 'center))))
+       (concat
+        "\n"
+        (mapconcat
+         (lambda (cell)
+           (concat "  "
+                   (propertize " " 'display
+                               (list (list 'slice 0 (* (car cell) row-height)
+                                           width row-height)
+                                     image))
+                   "   " (cdr cell)))
+         (cl-loop for text in (bongo-lyrics-window lyrics index rows)
+                  for row from 0 collect (cons row text))
+         "\n")
+        "\n")))
+   'bongo-artwork-area t))
+
+(defvar bongo-logo)
+
+(defvar-local bongo-artwork-track nil
+  "The playing track shown in the artwork area, as (FILE IMAGE LYRICS).")
+
+(defvar-local bongo-artwork-lyrics-index nil
+  "Index of the lyrics line shown in the middle of the artwork area.")
+
+(defvar bongo-lyrics-timer nil
+  "Timer following the playing track's lyrics.")
+
+(defun bongo-playlist-artwork-track (file)
+  "Return (FILE IMAGE LYRICS) for the playing track FILE.
+FILE is nil when nothing plays."
+  (if (equal file (car bongo-artwork-track))
+      bongo-artwork-track
+    (let ((lrc (and bongo-playlist-lyrics (bongo-lyrics-file file))))
+      (setq bongo-artwork-lyrics-index nil
+            bongo-artwork-track
+            (list file
+                  (or (bongo-track-artwork file) bongo-logo)
+                  (and lrc (ignore-errors (bongo-lyrics-parse lrc))))))))
+
+(defun bongo-playlist-update-artwork ()
+  "Show the artwork of the playing track at the top of the playlist.
+Show the Bongo logo when nothing plays or the track has no artwork.
+Show the track's timed lyrics, if any, beside the artwork."
+  (let (lyrics-shown)
+    (when (and bongo-playlist-artwork window-system)
+      (dolist (buffer (buffer-list))
+        (with-current-buffer buffer
+          (when (bongo-playlist-buffer-p)
+            (let* ((file (and bongo-player
+                              (bongo-player-running-p bongo-player)
+                              (bongo-player-file-name bongo-player)))
+                   (track (bongo-playlist-artwork-track file))
+                   (image (nth 1 track))
+                   (lyrics (and (> (length (nth 2 track)) 0) (nth 2 track)))
+                   (index (and lyrics
+                               (bongo-lyrics-index
+                                lyrics (or (bongo-player-elapsed-time
+                                            bongo-player)
+                                           0))))
+                   (start (if (get-text-property (point-min)
+                                                 'bongo-artwork-area)
+                              (point-min)
+                            (next-single-property-change
+                             (point-min) 'bongo-artwork-area))))
+              (when lyrics (setq lyrics-shown t))
+              (when (and image
+                         (not (and start index
+                                   (eql index bongo-artwork-lyrics-index))))
+                (setq bongo-artwork-lyrics-index index)
+                (with-silent-modifications
+                  (save-excursion
+                    (let ((inhibit-read-only t))
+                      (if (null start)
+                          (goto-char (point-min))
+                        (goto-char start)
+                        (delete-region
+                         start (or (next-single-property-change
+                                    start 'bongo-artwork-area)
+                                   (point-max))))
+                      (insert (bongo-artwork-area-string
+                               image lyrics index)))))))))))
+    (cond ((and lyrics-shown (null bongo-lyrics-timer))
+           (setq bongo-lyrics-timer
+                 (run-with-timer 0.25 0.25 'bongo-playlist-update-artwork)))
+          ((and (not lyrics-shown) bongo-lyrics-timer)
+           (cancel-timer bongo-lyrics-timer)
+           (setq bongo-lyrics-timer nil)))))
+
+(add-hook 'bongo-player-started-hook 'bongo-playlist-update-artwork)
+(add-hook 'bongo-player-explicitly-stopped-hook 'bongo-playlist-update-artwork)
 
 (defun bongo-maybe-insert-album-cover (directory-name)
   "Insert the album cover in DIRECTORY-NAME, if one exists.
@@ -8164,11 +8905,83 @@ Only do it if `bongo-join-inserted-tracks' is non-nil."
   (when bongo-join-inserted-tracks
     (unless (markerp end)
       (setq end (move-marker (make-marker) end)))
-    (goto-char beg)
-    (bongo-ignore-movement-errors
-      (bongo-snap-to-object-line)
+    (let ((fields bongo-potential-external-fields)
+          (level 1))
+      (while (<= level (length fields))
+        (bongo-join-track-runs beg end (cl-subseq fields 0 level)
+                               (and (< level (length fields)) fields))
+        (setq level (1+ level))))
+    (when bongo-collapse-inserted-albums
+      (bongo-collapse-album-sections beg end))))
+
+(defun bongo-collapse-album-sections (beg end)
+  "Collapse the expanded album sections whose headers are between BEG and END."
+  (save-excursion
+    (let ((line-move-ignore-invisible nil))
+      (goto-char beg)
       (while (< (point) end)
-        (bongo-join 'skip)))))
+        (when (and (bongo-header-line-p)
+                   (memq 'album (bongo-line-fields))
+                   (not (bongo-collapsed-header-line-p)))
+          (bongo-collapse))
+        (forward-line 1)))))
+
+(defun bongo-track-runs (beg end fields)
+  "Return runs of adjacent track lines between BEG and END sharing FIELDS.
+Each run is (START LAST-START COUNT VALUES), START and LAST-START being
+the line beginnings of its first and last tracks and VALUES the shared
+values of FIELDS.  Header lines break runs; tracks with an unknown value
+for any of FIELDS are left out."
+  (let ((runs nil) (current nil) (current-values nil))
+    (save-excursion
+      (goto-char beg)
+      (bongo-ignore-movement-errors
+        (bongo-snap-to-object-line)
+        (while (< (point) end)
+          (let* ((values (and (bongo-track-line-p)
+                              (not (bongo-action-track-line-p))
+                              (mapcar 'bongo-line-field-value fields)))
+                 (known (and values (not (memq 'unknown values)))))
+            (if (and known current (equal values current-values))
+                (setq current (list (nth 0 current) (bongo-point-at-bol)
+                                    (1+ (nth 2 current)) values))
+              (when current (push current runs))
+              (setq current (and known (list (bongo-point-at-bol)
+                                             (bongo-point-at-bol) 1 values))
+                    current-values values)))
+          (bongo-next-object-line))))
+    (when current (push current runs))
+    (nreverse runs)))
+
+(defun bongo-join-track-runs (beg end fields &optional finer-fields)
+  "Join runs of two or more tracks between BEG and END sharing FIELDS.
+Fields without a value are left out of the join, and runs without a
+value for the last of FIELDS are not joined.  If FINER-FIELDS is
+non-nil, leave runs that also share FINER-FIELDS to be joined on those
+instead."
+  (dolist (run (nreverse (bongo-track-runs beg end fields)))
+    (when (and (>= (nth 2 run) 2)
+               (car (last (nth 3 run)))
+               (not (and finer-fields
+                         (let ((finer (bongo-track-runs
+                                       (nth 0 run)
+                                       (save-excursion
+                                         (goto-char (nth 1 run))
+                                         (bongo-point-after-line))
+                                       finer-fields)))
+                           (and (= (length finer) 1)
+                                (= (nth 2 (car finer)) (nth 2 run)))))))
+      ;; The new header belongs to the section the run is in.
+      (let ((outer-fields (bongo-line-external-fields (nth 0 run))))
+        (bongo-join-region (nth 0 run)
+                           (save-excursion
+                             (goto-char (nth 1 run))
+                             (bongo-point-after-line))
+                           (cl-loop for field in fields
+                                    for value in (nth 3 run)
+                                    when value collect field))
+        (when outer-fields
+          (bongo-line-set-external-fields outer-fields (nth 0 run)))))))
 
 (defun bongo-insert-directory (directory-name)
   "Insert a new track line for each playable file in DIRECTORY-NAME.
@@ -8181,11 +8994,12 @@ insert the image in that file before the directory contents.
 
 Do not examine subdirectories of DIRECTORY-NAME."
   (interactive (list (expand-file-name
-                      (read-directory-name
-                       "Insert directory: " default-directory nil t
-                       (when (eq major-mode 'dired-mode)
-                         (when (file-directory-p (dired-get-filename))
-                           (dired-get-filename t)))))))
+                      (bongo-remember-insert-directory
+                       (read-directory-name
+                        "Insert directory: " (bongo-insert-prompt-directory) nil t
+                        (when (eq major-mode 'dired-mode)
+                          (when (file-directory-p (dired-get-filename))
+                            (dired-get-filename t))))))))
   (when (null (bongo-backend-matchers))
     (error "No backends are enabled; customize `bongo-enabled-backends'"))
   (with-bongo-buffer
@@ -8243,12 +9057,12 @@ If `bongo-insert-album-covers' is non-nil, then for each directory
   that contains a file whose name is in `bongo-album-cover-file-names',
   insert the image in that file before the directory contents."
   (interactive (list (expand-file-name
-                      (read-directory-name
-                       "Insert directory tree: "
-                       default-directory nil t
-                       (when (eq major-mode 'dired-mode)
-                         (when (file-directory-p (dired-get-filename))
-                           (dired-get-filename t)))))))
+                      (bongo-remember-insert-directory
+                       (read-directory-name
+                        "Insert directory tree: " (bongo-insert-prompt-directory) nil t
+                        (when (eq major-mode 'dired-mode)
+                          (when (file-directory-p (dired-get-filename))
+                            (dired-get-filename t))))))))
   (when (null (bongo-backend-matchers))
     (error "No backends are enabled; customize `bongo-enabled-backends'"))
   (when (not (file-directory-p directory-name))
@@ -8264,7 +9078,8 @@ If `bongo-insert-album-covers' is non-nil, then for each directory
               (point-min) (point-max) "sh" t t nil
               "-c" "xargs -0i find {} -type f -o -type l | wc -l")
              (string-to-number (buffer-string)))))
-      (bongo-insert-directory-tree-1 directory-name)
+      (let ((bongo-insert-root directory-name))
+        (bongo-insert-directory-tree-1 directory-name))
       (bongo-maybe-join-inserted-tracks beginning (point))))
   (message "Inserting directory tree...done"))
 
@@ -9518,13 +10333,144 @@ See `yank-pop' for the meaning of ARGUMENT."
     (yank-pop argument)
     (bongo-externalize-fields)))
 
-;; XXX: This probably does not work properly.
-(defun bongo-undo (&optional argument)
-  "In Bongo, undo some previous changes.
-See `undo' for the meaning of ARGUMENT."
-  (interactive "P")
-  (let ((inhibit-read-only t))
-    (undo argument)))
+;;;; Undo
+
+;; Bongo redraws line text without undo records, so Bongo undo restores
+;; whole-buffer snapshots.
+
+(defcustom bongo-undo-limit 50
+  "Maximum number of changes that `bongo-undo' can undo in a buffer."
+  :type 'integer
+  :group 'bongo)
+
+(defvar-local bongo-undo-snapshots nil
+  "Buffer states to return to with `bongo-undo', most recent first.
+Each element is (CONTENTS . POINT), CONTENTS keeping text properties.")
+
+(defvar-local bongo-redo-snapshots nil
+  "Buffer states undone by `bongo-undo', most recent first.")
+
+(defvar-local bongo-undo-pending-snapshot nil
+  "Snapshot taken before the first change of the current command, or nil.")
+
+(defvar-local bongo-undo-snapshot-command nil
+  "Value of `bongo-undo-command-count' when the pending snapshot was taken.")
+
+(defvar bongo-undo-command-count 0
+  "Number of commands run so far.")
+
+(defvar bongo-undo-pending-buffers nil
+  "Buffers holding a pending snapshot.")
+
+(defvar bongo-undo-restoring nil
+  "Non-nil while `bongo-undo' or `bongo-redo' restores a snapshot.")
+
+(defun bongo-undo-snapshot ()
+  "Return the state of the current buffer as (CONTENTS . POINT)."
+  (cons (save-restriction (widen) (buffer-string)) (point)))
+
+(defun bongo-undo-pre-command ()
+  "Start a new command for Bongo undo."
+  (setq bongo-undo-command-count (1+ bongo-undo-command-count)))
+
+(defun bongo-undo-before-change (_beg _end)
+  "Snapshot the buffer before its first change in the current command."
+  (unless (or bongo-undo-restoring
+              (eql bongo-undo-snapshot-command bongo-undo-command-count))
+    (setq bongo-undo-snapshot-command bongo-undo-command-count
+          bongo-undo-pending-snapshot (bongo-undo-snapshot))
+    (push (current-buffer) bongo-undo-pending-buffers)))
+
+(defun bongo-undo-record-pending ()
+  "Record the pending snapshot if the visible text changed since."
+  (let ((snapshot bongo-undo-pending-snapshot))
+    (setq bongo-undo-pending-snapshot nil)
+    (when (and snapshot
+               (not (string= (car snapshot)
+                             (save-restriction
+                               (widen)
+                               (buffer-substring-no-properties
+                                (point-min) (point-max))))))
+      (push snapshot bongo-undo-snapshots)
+      (setq bongo-redo-snapshots nil)
+      (when (> (length bongo-undo-snapshots) bongo-undo-limit)
+        (setcdr (nthcdr (1- bongo-undo-limit) bongo-undo-snapshots) nil)))))
+
+(defun bongo-undo-post-command ()
+  "Record the snapshots of the Bongo buffers the command changed."
+  (dolist (buffer bongo-undo-pending-buffers)
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (bongo-undo-record-pending))))
+  (setq bongo-undo-pending-buffers nil))
+
+(defun bongo-undo-restore (snapshot)
+  "Make the buffer look as in SNAPSHOT.
+Markers on lines that SNAPSHOT shares with the buffer stay on them."
+  (let ((bongo-undo-restoring t)
+        (inhibit-read-only t)
+        (contents (car snapshot))
+        (source (generate-new-buffer " *bongo-undo*")))
+    (unwind-protect
+        (save-restriction
+          (widen)
+          (with-current-buffer source
+            (insert contents))
+          (if (>= emacs-major-version 31)
+              (replace-region-contents (point-min) (point-max) source)
+            (with-no-warnings (replace-buffer-contents source)))
+          ;; The text now matches SNAPSHOT; take its properties too.
+          (set-text-properties (point-min) (point-max) nil)
+          (let ((pos 0)
+                (end (length contents)))
+            (while (< pos end)
+              (let ((next (or (next-property-change pos contents) end)))
+                (set-text-properties (+ (point-min) pos) (+ (point-min) next)
+                                     (text-properties-at pos contents))
+                (setq pos next)))))
+      (kill-buffer source))
+    ;; Marks follow the restored lines.
+    (when bongo-marking
+      (let (marking)
+        (save-excursion
+          (goto-char (point-min))
+          (while (not (eobp))
+            (when (bongo-marked-track-line-p)
+              (let ((reference (bongo-line-reference-counted-marker)))
+                (when reference
+                  (move-marker (car reference) (bongo-point-at-bol))
+                  (push reference marking))))
+            (forward-line 1)))
+        (setq bongo-marking (nreverse marking))))
+    (goto-char (min (cdr snapshot) (point-max)))))
+
+(defun bongo-undo-install ()
+  "Make `bongo-undo' track changes to the current buffer."
+  (setq buffer-undo-list t)
+  (add-hook 'pre-command-hook 'bongo-undo-pre-command)
+  (add-hook 'post-command-hook 'bongo-undo-post-command)
+  (add-hook 'before-change-functions 'bongo-undo-before-change nil t))
+
+(defun bongo-undo (&optional count)
+  "Undo the last COUNT changes to the Bongo buffer.
+Changes are insertions, deletions, joins and splits."
+  (interactive "p")
+  (dotimes (_ (or count 1))
+    (unless bongo-undo-snapshots
+      (user-error "No further undo information"))
+    (push (bongo-undo-snapshot) bongo-redo-snapshots)
+    (bongo-undo-restore (pop bongo-undo-snapshots)))
+  (setq bongo-undo-pending-snapshot nil))
+
+(defun bongo-redo (&optional count)
+  "Redo the last COUNT changes undone by `bongo-undo'."
+  (interactive "p")
+  (dotimes (_ (or count 1))
+    (unless bongo-redo-snapshots
+      (user-error "No further redo information"))
+    (push (bongo-undo-snapshot) bongo-undo-snapshots)
+    (bongo-undo-restore (pop bongo-redo-snapshots)))
+  (setq bongo-undo-pending-snapshot nil))
 
 
 ;;;; Enqueuing commands
@@ -9932,6 +10878,28 @@ This function dispatches to one of the following functions:
          (call-interactively 'bongo-rename-action-track))
         (t (error "No track at point"))))
 
+(defun bongo-copy-file-name (&optional point)
+  "Copy the full file name of the track at POINT to the kill ring."
+  (interactive)
+  (let ((file-name (and (bongo-track-line-p point)
+                        (bongo-line-file-name point))))
+    (unless file-name
+      (user-error "No file track at point"))
+    (unless (bongo-uri-p file-name)
+      (setq file-name (expand-file-name file-name)))
+    (kill-new file-name)
+    (message "Copied %s" file-name)
+    file-name))
+
+(defun bongo-dired-jump (&optional point)
+  "Visit the directory of the track at POINT in Dired, on its file."
+  (interactive)
+  (let ((file-name (and (bongo-track-line-p point)
+                        (bongo-line-file-name point))))
+    (unless (and file-name (not (bongo-uri-p file-name)))
+      (user-error "No local file track at point"))
+    (dired-jump nil (expand-file-name file-name))))
+
 (defun bongo-rename-local-file-track (new-name &optional point)
   "Rename the file corresponding to the track at POINT to NEW-NAME.
 This function uses `bongo-update-references-to-renamed-files'."
@@ -10130,7 +11098,8 @@ instead, use high-level functions such as `find-file'."
         'bongo-infoset 'bongo-uri-title 'bongo-track-length
         'bongo-stream-name 'bongo-stream-genre
         'bongo-fields 'bongo-external-fields
-        'bongo-header 'bongo-collapsed)
+        'bongo-header 'bongo-collapsed
+        'bongo-cue-start 'bongo-cue-end 'bongo-collection)
   "List of serializable text properties used in Bongo buffers.
 When a bongo Buffer is written to a file, only serializable text
 properties are saved; all other text properties are discarded.")
@@ -10257,6 +11226,7 @@ However, setting it through Custom does this automatically."
   (interactive)
   (let ((map bongo-mode-map))
     (define-key map "\C-m" 'bongo-dwim)
+    (define-key map "J" 'bongo-dired-jump)
     (define-key map [mouse-2] 'bongo-mouse-dwim)
     (define-key map [mouse-3] 'bongo-pop-up-context-menu)
     (define-key map "q" 'bongo-quit)
@@ -10265,6 +11235,7 @@ However, setting it through Custom does this automatically."
     (define-key map "H" 'bongo-list-buffers)
     (define-key map "l" 'bongo-recenter)
     (define-key map "$" 'bongo-toggle-collapsed)
+    (define-key map "\t" 'bongo-toggle-collapsed)
     (define-key map "p" 'previous-line)
     (define-key map "n" 'next-line)
     (substitute-key-definition
@@ -10288,6 +11259,10 @@ However, setting it through Custom does this automatically."
      'yank-pop 'bongo-yank-pop map global-map)
     (substitute-key-definition
      'undo 'bongo-undo map global-map)
+    (dolist (command '(undo undo-only undo-fu-only-undo))
+      (define-key map (vector 'remap command) 'bongo-undo))
+    (dolist (command '(undo-redo undo-fu-only-redo))
+      (define-key map (vector 'remap command) 'bongo-redo))
     (define-key map " " 'bongo-pause/resume)
     (define-key map "\C-c\C-m" 'bongo-play)
     (define-key map "\C-c\C-a" 'bongo-replay-current)
@@ -10504,6 +11479,7 @@ Do not use this mode directly.  Instead, use Bongo Playlist mode (see
   (when bongo-dnd-support
     (bongo-enable-dnd-support))
   (add-hook 'kill-buffer-query-functions 'bongo-confirm-player-stop t t)
+  (bongo-undo-install)
   (run-mode-hooks 'bongo-mode-hook))
 
 (define-derived-mode bongo-library-mode bongo-mode "Library"
@@ -10521,6 +11497,12 @@ if `bongo-prefer-library-buffers' is non-nil (the default).
     :group 'bongo :syntax-table nil :abbrev-table nil)
 
 (put 'bongo-library-mode 'mode-class 'special)
+
+(defvar bongo-playlist-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map "W" 'bongo-copy-file-name)
+    map)
+  "Keymap for Bongo Playlist mode.")
 
 (define-derived-mode bongo-playlist-mode bongo-mode "Playlist"
   "Major mode for Bongo playlist buffers.
@@ -10733,9 +11715,7 @@ If BUFFER is neither nil nor a buffer, return nil."
             (bongo-playlist-mode)
             (when (and window-system bongo-logo)
               (let ((inhibit-read-only t))
-                (insert "\n  ")
-                (insert-image bongo-logo "[Bongo logo]")
-                (insert "\n")))
+                (insert (bongo-artwork-area-string bongo-logo))))
             (when (not bongo-prefer-library-buffers)
               (bongo-insert-comment-text "
   Welcome to Bongo, the buffer-oriented media player!\n"))
